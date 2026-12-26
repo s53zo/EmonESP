@@ -33,6 +33,7 @@
 #include <Arduino.h>
 #include <PubSubClient.h>             // MQTT https://github.com/knolleary/pubsubclient PlatformIO lib: 89
 #include <WiFiClient.h>
+#include <ESP8266WiFi.h>
 
 WiFiClient espClient;                 // Create client for MQTT
 PubSubClient mqttclient(espClient);   // Create client for MQTT
@@ -207,6 +208,50 @@ void mqtt_publish(JsonDocument &data)
 // -------------------------------------------------------------------
 // MQTT state management
 //
+// One reading per loop pass during a report, no heap-built topic strings.
+static void wifiReport() {
+  static uint32_t last = 0;
+  static uint8_t field = 0;
+  const uint32_t now = millis();
+  if (!field && now - last < 60000UL) return;
+  if (!field) last = now;
+  char topic[96], value[18];
+  PGM_P key;
+  switch (field) {
+    case 0:
+      key = PSTR("rssi");
+      ltoa(WiFi.RSSI(), value, 10);
+      break;
+    case 1:
+      key = PSTR("bssid");
+      wifi_bssid(value);
+      break;
+    case 2:
+      key = PSTR("channel");
+      ultoa(WiFi.channel(), value, 10);
+      break;
+    case 3:
+      key = PSTR("reconnects");
+      ultoa(wifi_reconnects, value, 10);
+      break;
+    case 4:
+      key = PSTR("uptime");
+      ultoa(wifi_uptime, value, 10);
+      break;
+    default:
+      key = PSTR("disconnect_reason");
+      ultoa(wifi_last_reason, value, 10);
+      break;
+  }
+  field = (field + 1) % 6;
+  size_t prefix = mqtt_topic.length();
+  if (prefix + 6 + strlen_P(key) >= sizeof(topic)) return;
+  memcpy(topic, mqtt_topic.c_str(), prefix);
+  strcpy_P(topic + prefix, PSTR("/wifi/"));
+  strcpy_P(topic + prefix + 6, key);
+  mqttclient.publish(topic, value);
+}
+
 // Call every time around loop() if connected to the WiFi
 // -------------------------------------------------------------------
 void mqtt_loop()
@@ -235,7 +280,7 @@ void mqtt_loop()
       }
     } else {
       // if MQTT connected
-      mqttclient.loop();
+      if (mqttclient.loop() && !Update.isRunning()) wifiReport();
     }
   }
 

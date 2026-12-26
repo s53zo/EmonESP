@@ -25,6 +25,10 @@
 
 #include "emonesp.h"
 #include "wifi.h"
+#include "wifi_policy.h"
+extern "C" {
+#include <user_interface.h>
+}
 #include "app_config.h"
 #include <ESP8266WiFi.h>              // Connect to Wifi
 #include <ESP8266mDNS.h>              // Resolve URL for update server etc.
@@ -44,9 +48,75 @@ int apClients = 0;
 String connected_network = "";
 String ipaddress = "";
 
-int client_disconnects = 0;
-bool client_retry = false;
-unsigned long client_retry_time = 0;
+// The SDK owns one shared scan buffer. Never overlap it with the web UI.
+static bool roamingScan = false;
+static uint32_t webScanAt = 0;
+static bool webScanActive = false;
+static WifiPolicy policy;
+static uint32_t setupAt;
+static bool recoveryAP = false;
+static bool seenIP = false;
+uint32_t wifi_reconnects = 0;
+uint8_t wifi_last_reason = 0;
+
+bool wifi_web_scan_allowed() {
+  if (roamingScan) return false;
+  webScanAt = millis();
+  webScanActive = true;
+  return true;
+}
+
+// The SDK owns the linked list only during this callback. Keep one BSSID,
+// never a second copy of the results. Reassociate later in the main loop.
+static uint8_t activeBssid[6];
+uint32_t wifi_uptime = 0;
+
+void wifi_bssid(char *out) {
+  snprintf_P(out, 18, PSTR("%02X:%02X:%02X:%02X:%02X:%02X"),
+             activeBssid[0], activeBssid[1], activeBssid[2],
+             activeBssid[3], activeBssid[4], activeBssid[5]);
+}
+
+static uint8_t scanSsid[33];
+static uint32_t scanStarted;
+static WifiCandidate candidate;
+static bool ready = false;
+
+static void scanDone(void *result, STATUS status) {
+  if (!roamingScan) return;
+  if (status == OK) {
+    for (auto *ap = static_cast<bss_info *>(result); ap; ap = STAILQ_NEXT(ap, next)) {
+      if (ap->authmode != AUTH_WPA2_PSK && ap->authmode != AUTH_WPA_WPA2_PSK) continue;
+      candidate.consider(activeBssid, esid.c_str(), esid.length(),
+                         ap->bssid, ap->ssid, ap->ssid_len, ap->rssi);
+    }
+  }
+  ready = true;
+}
+
+static void startScan(uint32_t now) {
+  if (!epass.length() || esid.length() > 32) return;
+  memcpy(scanSsid, esid.c_str(), esid.length() + 1);
+  scan_config config = {};
+  config.ssid = scanSsid;
+  config.channel = 0; // All channels allowed by the radio's regulatory domain.
+  candidate = WifiCandidate();
+  ready = false;
+  scanStarted = now;
+  roamingScan = true;
+  if (!wifi_station_scan(&config, scanDone)) roamingScan = false;
+}
+
+static void finishScan(uint32_t now, bool eligible) {
+  if (!ready && now - scanStarted < 15000UL) return;
+  roamingScan = false;
+  if (ready && eligible && WiFi.isConnected() &&
+      WifiPolicy::improves(WiFi.RSSI(), candidate.level)) {
+    // Target this AP only for this attempt. Ordinary retries clear the BSSID.
+    WiFi.disconnect(false);
+    WiFi.begin(esid.c_str(), epass.c_str(), 0, candidate.id);
+  }
+}
 
 #ifdef WIFI_LED
 #ifndef WIFI_LED_ON_STATE
@@ -81,10 +151,6 @@ unsigned long wifiLedTimeOut = millis();
 #define WIFI_BUTTON_FACTORY_RESET_TIMEOUT   (10 * 1000)
 #endif
 
-#ifndef WIFI_CLIENT_RETRY_TIMEOUT
-#define WIFI_CLIENT_RETRY_TIMEOUT (5 * 60 * 1000)
-#endif
-
 int wifiButtonState = HIGH;
 unsigned long wifiButtonTimeOut = millis();
 bool apMessage = false;
@@ -95,6 +161,8 @@ bool apMessage = false;
 // -------------------------------------------------------------------
 void
 startAP() {
+  roamingScan = false;
+  recoveryAP = false;
   DBUGLN("Starting AP");
 
   if (wifi_mode_is_sta()) {
@@ -135,7 +203,7 @@ startClient()
   //DEBUG.print(F(" PSK:"));
   //DEBUG.println(epass.c_str());
   
-  client_disconnects = 0;
+  policy.transition(millis(), false);
 
   WiFi.begin(esid.c_str(), epass.c_str());
   WiFi.hostname(node_name.c_str());
@@ -175,8 +243,8 @@ void wifi_onStationModeGotIP(const WiFiEventStationModeGotIP &event)
   connected_network = esid;
 
   // Clear any error state
-  client_disconnects = 0;
-  client_retry = false;
+  if (seenIP) ++wifi_reconnects;
+  seenIP = true;
 
   if (MDNS.begin(node_name.c_str())) {
     MDNS.addService("http", "tcp", 80);
@@ -223,7 +291,8 @@ void wifi_onStationModeDisconnected(const WiFiEventStationModeDisconnected &even
   WIFI_DISCONNECT_REASON_HANDSHAKE_TIMEOUT == event.reason ? F("WIFI_DISCONNECT_REASON_HANDSHAKE_TIMEOUT") :
   F("UNKNOWN"));
 
-  client_disconnects++;
+  roamingScan = false;
+  wifi_last_reason = event.reason;
 
   MDNS.end();
 }
@@ -249,7 +318,10 @@ wifi_setup() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_OFF);
 
-  static auto _onStationModeConnected = WiFi.onStationModeConnected([](const WiFiEventStationModeConnected &event) { DBUGF("Connected to %s", event.ssid.c_str()); });
+  static auto _onStationModeConnected = WiFi.onStationModeConnected([](const WiFiEventStationModeConnected &event) {
+    memcpy(activeBssid, event.bssid, sizeof(activeBssid));
+    DBUGF("Connected to %s", event.ssid.c_str());
+  });
   static auto _onStationModeGotIP = WiFi.onStationModeGotIP(wifi_onStationModeGotIP);
   static auto _onStationModeDisconnected = WiFi.onStationModeDisconnected(wifi_onStationModeDisconnected);
   static auto _onSoftAPModeStationConnected = WiFi.onSoftAPModeStationConnected([](const WiFiEventSoftAPModeStationConnected &event) {
@@ -325,22 +397,41 @@ void wifi_loop()
     ESP.reset();
   }
 
-  // Manage state while connecting
-  if(isClientOnly && !WiFi.isConnected())
-  {
-    // If we have failed to connect turn on the AP
-    if(client_disconnects > 2) {
-      startAP();
-      client_retry = true;
-      client_retry_time = millis() + WIFI_CLIENT_RETRY_TIMEOUT;
+  // Rate-limit work even when the main loop spins thousands of times per second.
+  static uint32_t lastTick = 0;
+  const uint32_t now = millis();
+  if (now - lastTick >= 1000UL) {
+    const uint32_t seconds = (now - lastTick) / 1000UL;
+    lastTick += seconds * 1000UL;
+    wifi_uptime += seconds;
+    const bool running = !Update.isRunning();
+    if (webScanActive && now - webScanAt >= 15000UL) webScanActive = false;
+    if (roamingScan) {
+      finishScan(now, running && isClientOnly);
+    } else if (running && isClientOnly && esid.length()) {
+      bool online = WiFi.isConnected();
+      bool due = online && now - policy.lastTry >= 30000UL;
+      bool available = due && !webScanActive && !policy.cooling &&
+                       WiFi.scanComplete() != WIFI_SCAN_RUNNING &&
+                       ESP.getFreeHeap() >= 16000 && ESP.getMaxFreeBlockSize() >= 4096;
+      switch (policy.tick(now, online, due ? WiFi.RSSI() : 0, available)) {
+        case WifiPolicy::Scan:
+          startScan(now);
+          break;
+        case WifiPolicy::Retry:
+          // Forget any previously selected BSSID, including one that disappeared.
+          WiFi.begin(esid.c_str(), epass.c_str());
+          break;
+        case WifiPolicy::Setup:
+          startAP();
+          recoveryAP = true;
+          setupAt = now;
+          break;
+        default: break;
+      }
+    } else if (running && recoveryAP && !apClients && now - setupAt >= 60000UL) {
+      wifi_restart();
     }
-  }
-
-  // Remain in AP mode for 5 Minutes before resetting
-  if(isApOnly && 0 == apClients && client_retry && millis() > client_retry_time) {
-    DEBUG.println(F("client re-try, resetting"));
-    delay(50);
-    ESP.reset();
   }
 
   dnsServer.processNextRequest(); // Captive portal DNS re-dierct
@@ -354,6 +445,8 @@ void wifi_restart() {
 }
 
 void wifi_disconnect() {
+  roamingScan = false;
+  recoveryAP = false;
   wifi_turn_off_ap();
   if (wifi_mode_is_sta()) {
     WiFi.disconnect(true);

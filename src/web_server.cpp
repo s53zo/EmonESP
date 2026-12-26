@@ -165,6 +165,11 @@ handleScan(AsyncWebServerRequest *request) {
     return;
   }
 
+  if (!wifi_web_scan_allowed()) {
+    response->print(F("[]"));
+    request->send(response);
+    return;
+  }
 #ifndef ENABLE_ASYNC_WIFI_SCAN
   String json = "[";
   int n = WiFi.scanComplete();
@@ -487,6 +492,15 @@ handleStatus(AsyncWebServerRequest *request) {
   doc[F("wifi_client_connected")] = (int)wifi_client_connected();
   doc[F("net_connected")] = (int)wifi_client_connected();
   doc[F("srssi")] = WiFi.RSSI();
+  doc[F("wifi_uptime")] = wifi_uptime;
+  doc[F("wifi_reconnects")] = wifi_reconnects;
+  doc[F("wifi_disconnect_reason")] = wifi_last_reason;
+  if (WiFi.isConnected()) {
+    char bssid[18];
+    wifi_bssid(bssid);
+    doc[F("wifi_bssid")] = bssid;
+    doc[F("wifi_channel")] = WiFi.channel();
+  }
   doc[F("ipaddress")] = ipaddress;
 
   doc[F("emoncms_connected")] = (int)emoncms_connected;

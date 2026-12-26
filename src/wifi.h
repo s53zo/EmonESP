@@ -38,7 +38,11 @@ extern String ipaddress;
 
 extern void wifi_setup();
 extern void wifi_loop();
-extern void wifi_scan();
+extern bool wifi_web_scan_allowed();
+extern void wifi_bssid(char *out);
+extern uint32_t wifi_uptime;
+extern uint32_t wifi_reconnects;
+extern uint8_t wifi_last_reason;
 
 extern void wifi_restart();
 extern void wifi_disconnect();
