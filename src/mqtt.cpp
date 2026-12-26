@@ -149,6 +149,11 @@ boolean mqtt_connect()
   DEBUG.println(mqtt_server.c_str());
   
   String strID = String(ESP.getChipId());
+  if (!connectFits(MQTT_MAX_PACKET_SIZE, strID.length(), mqtt_user.length(),
+                   mqtt_pass.length(), MQTT_VERSION == MQTT_VERSION_3_1)) {
+    DEBUG.println(F("MQTT CONNECT exceeds packet capacity"));
+    return false;
+  }
   if (mqttclient.connect(strID.c_str(), mqtt_user.c_str(), mqtt_pass.c_str())) {  // Attempt to connect
     DEBUG.println(F("MQTT connected"));
     mqtt_publish("describe", node_type);
@@ -274,8 +279,10 @@ void mqtt_loop()
   if(config_mqtt_enabled())
   {
     if (!mqttclient.connected()) {
-      if (!Update.isRunning() && mqttRetry.take(millis(), MQTT_CONNECT_TIMEOUT))
+      if (!Update.isRunning() && mqttRetry.take(millis(), MQTT_CONNECT_TIMEOUT)) {
         mqtt_connect();
+        mqttRetry.last = millis(); // Even slow failures get a full retry interval.
+      }
     } else {
       // if MQTT connected
       if (mqttclient.loop() && !Update.isRunning()) wifiReport();

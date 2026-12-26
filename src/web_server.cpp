@@ -37,6 +37,7 @@
 #include "app_config.h"
 #include "wifi.h"
 #include "upload_session.h"
+#include "scan_list.h"
 #include "retry_timer.h"
 #include "mqtt.h"
 #include "input.h"
@@ -154,77 +155,37 @@ bool isPositive(AsyncWebServerRequest *request, const char *param) {
 }
 
 // -------------------------------------------------------------------
-// Wifi scan /scan not currently used
-// url: /scan
-//
-// First request will return 0 results unless you start scan from somewhere else (loop/setup)
-// Do not request more often than 3-5 seconds
-// -------------------------------------------------------------------
-void
-handleScan(AsyncWebServerRequest *request) {
+// The browser polls this route. Never keep a request alive during a scan.
+void handleScan(AsyncWebServerRequest *request) {
   AsyncResponseStream *response;
-  if(false == requestPreProcess(request, response, CONTENT_TYPE_JSON)) {
-    return;
-  }
-
-  if (!wifi_web_scan_allowed()) {
-    response->print(F("[]"));
-    request->send(response);
-    return;
-  }
-#ifndef ENABLE_ASYNC_WIFI_SCAN
-  String json = "[";
-  int n = WiFi.scanComplete();
-  if(n == -2) {
-    WiFi.scanNetworks(true, false);
-  } else if(n >= 0) {
-    for (int i = 0; i < n; ++i) {
-      if(i) json += ",";
-      json += "{";
-      json += "\"rssi\":"+String(WiFi.RSSI(i));
-      json += ",\"ssid\":\""+WiFi.SSID(i)+"\"";
-      json += ",\"bssid\":\""+WiFi.BSSIDstr(i)+"\"";
-      json += ",\"channel\":"+String(WiFi.channel(i));
-      json += ",\"secure\":"+String(WiFi.encryptionType(i));
-      json += ",\"hidden\":"+String(WiFi.isHidden(i)?"true":"false");
-      json += "}";
+  if (!requestPreProcess(request, response, CONTENT_TYPE_JSON)) return;
+  response->print('[');
+  if (wifi_web_scan_allowed()) {
+    const int count = WiFi.scanComplete();
+    if (count == WIFI_SCAN_FAILED) {
+      if (ESP.getFreeHeap() >= 16000 && ESP.getMaxFreeBlockSize() >= 4096)
+        WiFi.scanNetworks(true, false);
+    } else if (count >= 0) {
+      ScanList top;
+      for (int i = 0; i < count; ++i) top.insert(i, WiFi.RSSI(i));
+      StaticJsonDocument<JSON_OBJECT_SIZE(6) + 80> row;
+      for (unsigned j = 0; j < top.count && ESP.getFreeHeap() >= 8192; ++j) {
+        const int i = top.index[j];
+        row.clear();
+        row["rssi"] = top.level[j];
+        row["ssid"] = WiFi.SSID(i);
+        row["bssid"] = WiFi.BSSIDstr(i);
+        row["channel"] = WiFi.channel(i);
+        row["secure"] = WiFi.encryptionType(i);
+        row["hidden"] = WiFi.isHidden(i) ? "true" : "false";
+        if (j) response->print(',');
+        serializeJson(row, *response);
+      }
+      WiFi.scanDelete();
     }
-    WiFi.scanDelete();
   }
-  json += "]";
-  response->print(json);
+  response->print(']');
   request->send(response);
-#else // ENABLE_ASYNC_WIFI_SCAN
-  // Async WiFi scan need the Git version of the ESP8266 core
-  if(WIFI_SCAN_RUNNING == WiFi.scanComplete()) {
-    response->setCode(500);
-    response->setContentType(CONTENT_TYPE_TEXT);
-    response->print(F("Busy"));
-    request->send(response);
-    return;
-  }
-
-  DBUGF("Starting WiFi scan");
-  WiFi.scanNetworksAsync([request, response](int networksFound) {
-    DBUGF("%d networks found", networksFound);
-    String json = "[";
-    for (int i = 0; i < networksFound; ++i) {
-      if(i) json += ",";
-      json += "{";
-      json += "\"rssi\":"+String(WiFi.RSSI(i));
-      json += ",\"ssid\":\""+WiFi.SSID(i)+"\"";
-      json += ",\"bssid\":\""+WiFi.BSSIDstr(i)+"\"";
-      json += ",\"channel\":"+String(WiFi.channel(i));
-      json += ",\"secure\":"+String(WiFi.encryptionType(i));
-      json += ",\"hidden\":"+String(WiFi.isHidden(i)?"true":"false");
-      json += "}";
-    }
-    WiFi.scanDelete();
-    json += "]";
-    response->print(json);
-    request->send(response);
-  }, false);
-#endif
 }
 
 // -------------------------------------------------------------------
@@ -726,6 +687,25 @@ handleUpdateGet(AsyncWebServerRequest *request) {
 }
 
 static UploadSession upload;
+static WiFiSleepType_t previousSleep;
+
+bool web_update_busy() {
+  return upload.owner || Update.isRunning() || systemRestartTime || systemRebootTime;
+}
+
+// The parser adds each completed file to params before the next file starts.
+// This survives session cancellation, including the idle timeout.
+static unsigned uploadedFiles(AsyncWebServerRequest *request) {
+  unsigned files = 0;
+  for (size_t i = 0; i < request->params(); ++i)
+    if (request->getParam(i)->isFile()) ++files;
+  return files;
+}
+
+static void restoreUpdater() {
+  Update.runAsync(false);
+  WiFi.setSleepMode(previousSleep);
+}
 
 static bool uploadAuthorized(AsyncWebServerRequest *request) {
   return !www_username.length() ||
@@ -735,6 +715,7 @@ static bool uploadAuthorized(AsyncWebServerRequest *request) {
 static void cancelUpload() {
   upload = UploadSession();
   if (Update.isRunning()) Update.end(false);
+  restoreUpdater();
 }
 
 void handleUpdatePost(AsyncWebServerRequest *request) {
@@ -745,10 +726,11 @@ void handleUpdatePost(AsyncWebServerRequest *request) {
   }
   bool success = false;
   if (upload.owner == request) {
-    if (upload.canCommit(request, millis()) && Update.isRunning() && !Update.hasError()) {
+    if (uploadedFiles(request) == 1 && upload.canCommit(request, millis()) && Update.isRunning() && !Update.hasError()) {
       // Only commit after the multipart request itself has finished.
       upload = UploadSession();
       success = Update.end(true);
+      if (!success) restoreUpdater();
     } else {
       cancelUpload();
     }
@@ -763,11 +745,15 @@ void handleUpdatePost(AsyncWebServerRequest *request) {
 void handleUpdateUpload(AsyncWebServerRequest *request, String filename, size_t index,
                         uint8_t *data, size_t len, bool final) {
   if (!index && !upload.owner) {
-    if (!len || !uploadAuthorized(request) || Update.isRunning() || systemRestartTime) return;
+    if (!len || web_update_busy() || uploadedFiles(request) || !uploadAuthorized(request)) return;
     size_t space = ESP.getFreeSketchSpace();
     if (space <= 0x1000) return;
+    previousSleep = WiFi.getSleepMode();
     Update.runAsync(true);
-    if (!Update.begin((space - 0x1000) & 0xFFFFF000, U_FLASH)) return;
+    if (!Update.begin((space - 0x1000) & 0xFFFFF000, U_FLASH)) {
+      restoreUpdater();
+      return;
+    }
     upload.owner = request;
     upload.lastWrite = millis();
     request->onDisconnect([request]() {

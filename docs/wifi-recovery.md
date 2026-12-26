@@ -1,4 +1,4 @@
-# ESP8266 Wi-Fi recovery (3.1.4-k8.2)
+# ESP8266 Wi-Fi recovery (3.1.4-k8.3)
 
 This branch starts at upstream 3.1.4. The tested build target is `emonesp`
 (HUZZAH, 4 MB, 80 MHz). No SSID, credentials, AP addresses or channel
@@ -14,6 +14,9 @@ keep the 3.1.4 format.
   at first boot or by releasing the physical button after five seconds and
   before ten seconds. Ten seconds triggers factory reset. The setup AP is
   open by default. Check button access before changing credentials.
+  On boards sharing GPIO0 between the LED and button, only the input sample
+  counts as a press. Short presses toggle the output on release. Setup and
+  reset holds do not toggle the output first. Uploads suppress button actions.
 * Sample RSSI every 30 seconds. Two consecutive samples below −75 dBm
   allow an asynchronous scan across all supported channels for the configured
   SSID. Only a different WPA2 or WPA/WPA2 mixed PSK radio at least 8 dB
@@ -25,14 +28,23 @@ keep the 3.1.4 format.
   The SDK allocates its own scan results. The application walks them once
   in the callback and saves only the strongest candidate. A scan can still
   briefly interrupt packet reception while the radio visits other channels.
+* The browser scan lists up to 12 strongest entries and may return fewer
+  under memory pressure. This limit does not affect automatic roaming.
+  The Arduino web scan still allocates its result array. Offline recovery
+  waits at most 15 seconds for an in-progress browser scan.
 * The existing MQTT loop reconnects independently. Broker outages alone
-  never cause roaming. MQTT retries at five-second intervals. Failed time
+  never cause roaming. MQTT waits five seconds after each attempt. The
+  PubSubClient socket timeout is two seconds. An oversized CONNECT is
+  rejected before writing to its packet buffer. Failed time
   server updates are throttled to one attempt per 30 seconds and skipped
   offline. Individual DNS and network calls can still block. This firmware
-  does not buffer measurements offline.
+  does not buffer measurements offline. In Timer mode the output stays
+  off until the first successful time sync after boot. Manual On and Off
+  are independent of clock sync.
 * HTTP firmware uploads use the configured web login if set. An incomplete
   upload is discarded on disconnect or after 30 seconds with no writes.
-  Only the owning request can finish the upload. These checks cover the
+  A request can upload one file. ArduinoOTA polling pauses during the
+  HTTP upload and while waiting for restart. These checks cover the
   web uploader. They do not add authentication to the separate ArduinoOTA
   service or provide firmware signature verification.
 
@@ -65,7 +77,7 @@ done
 
 The output is `.pio/build/emonesp/firmware.bin`. The branch's first commit
 pins the legacy dependencies and can be used as a comparison build.
-Host tests cover policy decisions, MQTT command bounds, reconnect and
+Host tests cover button handling, scan ranking, MQTT packet bounds, reconnect and
 deferred timers, and HTTP upload session state. Hardware and transport
 behaviour still need bench testing.
 

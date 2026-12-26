@@ -38,6 +38,7 @@ extern String ipaddress;
 
 extern void wifi_setup();
 extern void wifi_loop();
+extern bool wifi_take_button_press();
 extern bool wifi_web_scan_allowed();
 extern void wifi_bssid(char *out);
 extern uint32_t wifi_uptime;

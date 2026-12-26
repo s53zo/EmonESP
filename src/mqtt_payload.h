@@ -10,3 +10,15 @@ bool copyCommand(char (&out)[N], const unsigned char *data, size_t size) {
   out[size] = 0;
   return true;
 }
+
+// PubSubClient 2.6 serializes CONNECT before checking available buffer space.
+// The header reserves five bytes, then protocol, flags, keepalive and three
+// two-byte lengths. Check each subtraction before computing the next one.
+inline bool connectFits(size_t capacity, size_t client, size_t user, size_t password,
+                        bool legacy) {
+  const size_t overhead = legacy ? 23 : 21;
+  if (capacity < overhead) return false;
+  capacity -= overhead;
+  return client <= capacity && user <= capacity - client &&
+         password <= capacity - client - user;
+}

@@ -39,10 +39,7 @@
 WiFiUDP ntpUDP;
 NTPClient timeClient(ntpUDP,"europe.pool.ntp.org",time_offset,60000);
 unsigned long last_ctrl_update = 0;
-unsigned long last_pushbtn_check = 0;
-bool pushbtn_action = 0;
-bool pushbtn_state = 0;
-bool last_pushbtn_state = 0;
+static bool clockSynced = false;
 
 static uint32_t last_mem = 0;
 static uint32_t start_mem = 0;
@@ -129,8 +126,8 @@ void led_flash(int ton, int toff) {
 // -------------------------------------------------------------------
 void loop()
 {
-  if (millis() > mem_info_update) {
-    mem_info_update = millis() + 2000;
+  if (millis() - mem_info_update >= 2000UL) {
+    mem_info_update = millis();
     uint32_t current = ESP.getFreeHeap();
     int32_t diff = (int32_t)(last_mem - current);
     if(diff != 0) {
@@ -139,13 +136,15 @@ void loop()
     }
   }
 
-  ota_loop();
+  if (!web_update_busy()) ota_loop();
   web_server_loop();
   wifi_loop();
   // NTPClient only records successful updates and blocks on timeout.
   static RetryTimer ntpRetry;
-  if (wifi_client_connected() && !Update.isRunning() && ntpRetry.take(millis(), 30000UL))
-    timeClient.update();
+  if (wifi_client_connected() && !Update.isRunning() && ntpRetry.take(millis(), 30000UL)) {
+    if (timeClient.update()) clockSynced = true;
+    ntpRetry.last = millis();
+  }
 
   StaticJsonDocument<512> data;
   boolean gotInput = input_get(data);
@@ -170,13 +169,15 @@ void loop()
     ctrl_state = 0; // default off
 
     // 1. Timer
-    int timenow = timeClient.getHours()*100+timeClient.getMinutes();
-    
-    if (timer_stop1>=timer_start1 && (timenow>=timer_start1 && timenow<timer_stop1)) ctrl_state = 1;
-    if (timer_stop2>=timer_start2 && (timenow>=timer_start2 && timenow<timer_stop2)) ctrl_state = 1;
+    if (clockSynced) {
+      int timenow = timeClient.getHours()*100+timeClient.getMinutes();
 
-    if (timer_stop1<timer_start1 && (timenow>=timer_start1 || timenow<timer_stop1)) ctrl_state = 1;
-    if (timer_stop2<timer_start2 && (timenow>=timer_start2 || timenow<timer_stop2)) ctrl_state = 1;    
+      if (timer_stop1>=timer_start1 && (timenow>=timer_start1 && timenow<timer_stop1)) ctrl_state = 1;
+      if (timer_stop2>=timer_start2 && (timenow>=timer_start2 && timenow<timer_stop2)) ctrl_state = 1;
+
+      if (timer_stop1<timer_start1 && (timenow>=timer_start1 || timenow<timer_stop1)) ctrl_state = 1;
+      if (timer_stop2<timer_start2 && (timenow>=timer_start2 || timenow<timer_stop2)) ctrl_state = 1;
+    }
 
     // 2. On/Off
     if (ctrl_mode=="On") ctrl_state = 1;
@@ -195,21 +196,11 @@ void loop()
     #endif
   }
   // --------------------------------------------------------------
-  if ((millis()-last_pushbtn_check)>100) {
-    last_pushbtn_check = millis();
-
-    last_pushbtn_state = pushbtn_state;
-    pushbtn_state = !digitalRead(0);
-    
-    if (pushbtn_state && last_pushbtn_state && !pushbtn_action) {
-      pushbtn_action = 1;
-      if (ctrl_mode=="On") ctrl_mode = "Off"; else ctrl_mode = "On";
-      if (mqtt_server!=0) mqtt_publish("out/ctrlmode",String(ctrl_mode));
-
-    }
-    if (!pushbtn_state && !last_pushbtn_state) pushbtn_action = 0;
+  if (wifi_take_button_press()) {
+    ctrl_mode = ctrl_mode == "On" ? "Off" : "On";
+    ctrl_update = 1;
+    if (mqtt_server.length()) mqtt_publish("out/ctrlmode", ctrl_mode);
   }
-  
 } // end loop
 
 String getTime() {

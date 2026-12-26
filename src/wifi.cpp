@@ -26,6 +26,7 @@
 #include "emonesp.h"
 #include "wifi.h"
 #include "wifi_policy.h"
+#include "button_policy.h"
 extern "C" {
 #include <user_interface.h>
 }
@@ -58,7 +59,8 @@ uint32_t wifi_reconnects = 0;
 uint8_t wifi_last_reason = 0;
 
 bool wifi_web_scan_allowed() {
-  if (roamingScan || Update.isRunning()) return false;
+  if (roamingScan || Update.isRunning() ||
+      (wifi_mode_is_sta_only() && !WiFi.isConnected())) return false;
   webScanAt = millis();
   webScanActive = true;
   return true;
@@ -149,9 +151,14 @@ uint32_t lastLedChange = 0;
 #define WIFI_BUTTON_FACTORY_RESET_TIMEOUT   (10 * 1000)
 #endif
 
-int wifiButtonState = HIGH;
-unsigned long wifiButtonTimeOut = millis();
-bool apMessage = false;
+static ButtonPolicy buttonPolicy;
+static bool shortPress = false;
+
+bool wifi_take_button_press() {
+  const bool pending = shortPress;
+  shortPress = false;
+  return pending;
+}
 
 // -------------------------------------------------------------------
 // Start Access Point
@@ -301,6 +308,9 @@ wifi_setup() {
   digitalWrite(WIFI_LED, wifiLedState);
 #endif
 
+#if WIFI_BUTTON != WIFI_LED
+  pinMode(WIFI_BUTTON, INPUT_PULLUP);
+#endif
   randomSeed(analogRead(0));
 
   // If we have an SSID configured at this point we have likely
@@ -370,30 +380,18 @@ void wifi_loop()
   digitalWrite(WIFI_LED, wifiLedState);
 #endif
 
-  //DBUGF("%lu %d %d", millis() - wifiButtonTimeOut, button, wifiButtonState);
-  if(wifiButtonState != button)
-  {
-    wifiButtonState = button;
-    if(LOW == button) {
-      DBUGF("Button pressed");
-      wifiButtonTimeOut = millis();
-    } else {
-      DBUGF("Button released");
-      if(millis() - wifiButtonTimeOut >= WIFI_BUTTON_AP_TIMEOUT) {
-        startAP();
-      }
-    }
-  }
-
-  if(LOW == wifiButtonState && millis() - wifiButtonTimeOut >= WIFI_BUTTON_FACTORY_RESET_TIMEOUT)
-  {
-    delay(1000);
-
-    config_reset();
-    ESP.eraseConfig();
-
-    delay(50);
-    ESP.reset();
+  switch (buttonPolicy.sample(millis(), button == WIFI_BUTTON_PRESSED_STATE,
+                              Update.isRunning(), WIFI_BUTTON_AP_TIMEOUT,
+                              WIFI_BUTTON_FACTORY_RESET_TIMEOUT)) {
+    case ButtonPolicy::Toggle: shortPress = true; break;
+    case ButtonPolicy::Setup: startAP(); break;
+    case ButtonPolicy::Reset:
+      config_reset();
+      ESP.eraseConfig();
+      delay(50);
+      ESP.reset();
+      break;
+    default: break;
   }
 
   // Rate-limit work even when the main loop spins thousands of times per second.
@@ -412,7 +410,9 @@ void wifi_loop()
     }
     if (roamingScan) {
       finishScan(now, running && isClientOnly);
-    } else if (running && isClientOnly && esid.length()) {
+    } else if (running && isClientOnly && esid.length() &&
+               !(webScanActive && now - webScanAt < 15000UL &&
+                 WiFi.scanComplete() == WIFI_SCAN_RUNNING)) {
       bool online = WiFi.isConnected();
       bool due = online && policy.sampleDue(now);
       bool available = due && !webScanActive &&
