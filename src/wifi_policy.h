@@ -3,30 +3,33 @@
 
 // All time intervals use unsigned elapsed time, including across millis() wrap.
 struct WifiPolicy {
-  enum Action { Idle, Retry, Setup, Scan };
-  uint32_t changed = 0, lastTry = 0, lastScan = 0;
+  enum Action { Idle, Retry, Scan };
+  uint32_t lastTry = 0, lastScan = 0;
   uint8_t attempts = 0;
   bool online = false, weak = false, cooling = false;
 
   void transition(uint32_t now, bool connected) {
     online = connected;
     weak = false;
-    changed = lastTry = now;
+    lastTry = now;
     attempts = 0;
+  }
+
+  bool sampleDue(uint32_t now) const {
+    return online && now - lastTry >= 30000UL;
   }
 
   Action tick(uint32_t now, bool connected, int rssi, bool canScan) {
     if (connected != online) transition(now, connected);
     if (cooling && now - lastScan >= 600000UL) cooling = false;
     if (!connected) {
-      if (now - changed >= 300000UL) return Setup;
       const uint32_t wait = attempts >= 3 ? 30000UL : (5000UL << attempts);
       if (now - lastTry < wait) return Idle;
       lastTry = now;
       if (attempts < 3) ++attempts;
       return Retry;
     }
-    if (now - lastTry < 30000UL) return Idle;
+    if (!sampleDue(now)) return Idle;
     lastTry = now;
     bool previous = weak;
     weak = rssi < -75;

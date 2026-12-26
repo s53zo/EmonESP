@@ -7,12 +7,12 @@ int main() {
   P p;
   uint32_t t = UINT32_MAX - 1000;
   p.transition(t, false);
-  for (uint32_t d = 0; d < 300000; d += 1000) {
+  for (uint32_t d = 0; d < 3600000; d += 1000) {
     bool retry = d == 5000 || d == 15000 || (d >= 35000 && (d - 35000) % 30000 == 0);
     assert(p.tick(t + d, false, 0, true) == (retry ? P::Retry : P::Idle));
   }
-  assert(p.tick(t + 300000, false, 0, true) == P::Setup);
-  t += 301000;
+  assert(p.tick(t + 3600000, false, 0, true) == P::Idle);
+  t += 3601000;
   assert(p.tick(t, true, -82, true) == P::Idle);
   assert(p.tick(t + 30000, true, -82, true) == P::Idle);
   assert(p.tick(t + 60000, true, -75, true) == P::Idle);
@@ -24,6 +24,7 @@ int main() {
   assert(p.tick(t + 180000, true, -79, true) == P::Idle);
   for (uint32_t d = 210000; d < 750000; d += 30000)
     assert(p.tick(t + d, true, -79, true) == P::Idle);
+  assert(p.sampleDue(t + 750000));
   assert(p.tick(t + 750000, true, -79, true) == P::Scan);
   assert(!P::improves(-79, -78));
   assert(!P::improves(-80, -73));

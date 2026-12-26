@@ -26,6 +26,8 @@
 #include "emonesp.h"
 #include "wifi.h"
 #include "mqtt.h"
+#include "retry_timer.h"
+#include "mqtt_payload.h"
 #include "app_config.h"
 
 #include "espal.h"
@@ -38,8 +40,8 @@
 WiFiClient espClient;                 // Create client for MQTT
 PubSubClient mqttclient(espClient);   // Create client for MQTT
 
-static long nextMqttReconnectAttempt = 0;
-static unsigned long mqttRestartTime = 0;
+static RetryTimer mqttRetry;
+static bool restartRequested = false;
 
 int clientTimeout = 0;
 int i = 0;
@@ -53,11 +55,11 @@ int i = 0;
 // -------------------------------------------------------------------
 static void mqtt_msg_callback(char *topic, byte *payload, unsigned int length) {
   
-  String topicstr = String(topic);
-  String payloadstr = String((char *)payload);
-  payloadstr = payloadstr.substring(0,length);
-  
-  DBUGF("Message arrived topic:[%s] payload: [%s]", topic, payload);
+  char command[MQTT_MAX_PACKET_SIZE + 1];
+  if (!copyCommand(command, payload, length)) return;
+  String topicstr(topic);
+  String payloadstr(command);
+  DBUGF("Message arrived topic:[%s] bytes: %u", topic, length);
 
   // --------------------------------------------------------------------------
   // State 
@@ -259,25 +261,21 @@ void mqtt_loop()
   Profile_Start(mqtt_loop);
 
   // Do we need to restart MQTT?
-  if(mqttRestartTime > 0 && millis() > mqttRestartTime) 
+  if (restartRequested)
   {
-    mqttRestartTime = 0;
+    restartRequested = false;
     if (mqttclient.connected()) {
       DBUGF("Disconnecting MQTT");
       mqttclient.disconnect();
     }
-    nextMqttReconnectAttempt = 0;
+    mqttRetry.armed = false;
   }
 
   if(config_mqtt_enabled())
   {
     if (!mqttclient.connected()) {
-      long now = millis();
-      // try and reconnect every x seconds
-      if (now > nextMqttReconnectAttempt) {
-        nextMqttReconnectAttempt = now + MQTT_CONNECT_TIMEOUT;
-        mqtt_connect(); // Attempt to reconnect
-      }
+      if (!Update.isRunning() && mqttRetry.take(millis(), MQTT_CONNECT_TIMEOUT))
+        mqtt_connect();
     } else {
       // if MQTT connected
       if (mqttclient.loop() && !Update.isRunning()) wifiReport();
@@ -290,7 +288,7 @@ void mqtt_loop()
 void mqtt_restart()
 {
   // If connected disconnect MQTT to trigger re-connect with new details
-  mqttRestartTime = millis();
+  restartRequested = true;
 }
 
 boolean mqtt_connected()

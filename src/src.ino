@@ -34,6 +34,7 @@
 #include "http.h"
 #include "autoauth.h"
 #include <NTPClient.h>
+#include "retry_timer.h"
 
 WiFiUDP ntpUDP;
 NTPClient timeClient(ntpUDP,"europe.pool.ntp.org",time_offset,60000);
@@ -141,7 +142,10 @@ void loop()
   ota_loop();
   web_server_loop();
   wifi_loop();
-  timeClient.update();
+  // NTPClient only records successful updates and blocks on timeout.
+  static RetryTimer ntpRetry;
+  if (wifi_client_connected() && !Update.isRunning() && ntpRetry.take(millis(), 30000UL))
+    timeClient.update();
 
   StaticJsonDocument<512> data;
   boolean gotInput = input_get(data);

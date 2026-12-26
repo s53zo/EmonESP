@@ -36,6 +36,8 @@
 #include "web_server_static.h"
 #include "app_config.h"
 #include "wifi.h"
+#include "upload_session.h"
+#include "retry_timer.h"
 #include "mqtt.h"
 #include "input.h"
 #include "emoncms.h"
@@ -175,7 +177,7 @@ handleScan(AsyncWebServerRequest *request) {
   int n = WiFi.scanComplete();
   if(n == -2) {
     WiFi.scanNetworks(true, false);
-  } else if(n) {
+  } else if(n >= 0) {
     for (int i = 0; i < n; ++i) {
       if(i) json += ",";
       json += "{";
@@ -188,9 +190,6 @@ handleScan(AsyncWebServerRequest *request) {
       json += "}";
     }
     WiFi.scanDelete();
-    if(WiFi.scanComplete() == -2){
-      WiFi.scanNetworks(true);
-    }
   }
   json += "]";
   response->print(json);
@@ -244,7 +243,7 @@ handleAPOff(AsyncWebServerRequest *request) {
   request->send(response);
 
   DBUGLN(F("Turning AP Off"));
-  apOffTime = millis() + 1000;
+  apOffTime = scheduleAfter(millis(), 1000);
 }
 
 // -------------------------------------------------------------------
@@ -266,7 +265,7 @@ handleSaveNetwork(AsyncWebServerRequest *request) {
 
     response->setCode(200);
     response->print(F("saved"));
-    wifiRestartTime = millis() + 2000;
+    wifiRestartTime = scheduleAfter(millis(), 2000);
   } else {
     response->setCode(400);
     response->print(F("No SSID"));
@@ -596,7 +595,7 @@ handleRst(AsyncWebServerRequest *request) {
   response->print(F("1"));
   request->send(response);
 
-  systemRebootTime = millis() + 1000;
+  systemRebootTime = scheduleAfter(millis(), 1000);
 }
 
 // -------------------------------------------------------------------
@@ -614,7 +613,7 @@ handleRestart(AsyncWebServerRequest *request) {
   response->print(F("1"));
   request->send(response);
 
-  systemRestartTime = millis() + 1000;
+  systemRestartTime = scheduleAfter(millis(), 1000);
 }
 
 // -------------------------------------------------------------------
@@ -719,72 +718,71 @@ handleUpdateGet(AsyncWebServerRequest *request) {
 
   response->setCode(200);
   response->print(
-    F("<html><form method='POST' action='/update' enctype='multipart/form-data'>"
+    F("<html><form method='POST' action='/upload' enctype='multipart/form-data'>"
         "<input type='file' name='firmware'> "
         "<input type='submit' value='Update'>"
       "</form></html>"));
   request->send(response);
 }
 
-void
-handleUpdatePost(AsyncWebServerRequest *request) {
-  bool shouldReboot = !Update.hasError();
-  AsyncWebServerResponse *response = request->beginResponse(200, CONTENT_TYPE_TEXT, shouldReboot ? "OK" : "FAIL");
-  response->addHeader("Connection", "close");
-  request->send(response);
+static UploadSession upload;
 
-  if(shouldReboot) {
-    systemRestartTime = millis() + 1000;
-  }
+static bool uploadAuthorized(AsyncWebServerRequest *request) {
+  return !www_username.length() ||
+         request->authenticate(www_username.c_str(), www_password.c_str());
 }
 
-extern "C" uint32_t _SPIFFS_start;
-extern "C" uint32_t _SPIFFS_end;
+static void cancelUpload() {
+  upload = UploadSession();
+  if (Update.isRunning()) Update.end(false);
+}
 
-void
-handleUpdateUpload(AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final)
-{
-  if(!index)
-  {
-    dumpRequest(request);
-
-    DBUGF("Update Start: %s", filename.c_str());
-
-    DBUGVAR(data[0]);
-    //int command = data[0] == 0xE9 ? U_FLASH : U_SPIFFS;
-    int command = U_FLASH;
-    size_t updateSize = U_FLASH == command ?
-      (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000 :
-      ((size_t) &_SPIFFS_end - (size_t) &_SPIFFS_start);
-
-    DBUGVAR(command);
-    DBUGVAR(updateSize);
-
-    Update.runAsync(true);
-    if(!Update.begin(updateSize, command)) {
-#ifdef ENABLE_DEBUG
-      Update.printError(DEBUG_PORT);
-#endif
-    }
+void handleUpdatePost(AsyncWebServerRequest *request) {
+  if (!uploadAuthorized(request)) {
+    if (upload.owner == request) cancelUpload();
+    request->requestAuthentication(node_name.c_str());
+    return;
   }
-  if(!Update.hasError())
-  {
-    if(Update.write(data, len) != len) {
-#ifdef ENABLE_DEBUG
-      Update.printError(DEBUG_PORT);
-#endif
-    }
-  }
-  if(final)
-  {
-    if(Update.end(true)) {
-      DBUGF("Update Success: %uB\n", index+len);
+  bool success = false;
+  if (upload.owner == request) {
+    if (upload.canCommit(request, millis()) && Update.isRunning() && !Update.hasError()) {
+      // Only commit after the multipart request itself has finished.
+      upload = UploadSession();
+      success = Update.end(true);
     } else {
-#ifdef ENABLE_DEBUG
-      Update.printError(DEBUG_PORT);
-#endif
+      cancelUpload();
     }
   }
+  auto *response = request->beginResponse(success ? 200 : 400, CONTENT_TYPE_TEXT,
+                                          success ? "OK" : "FAIL");
+  response->addHeader("Connection", "close");
+  request->send(response);
+  if (success) systemRestartTime = scheduleAfter(millis(), 1000);
+}
+
+void handleUpdateUpload(AsyncWebServerRequest *request, String filename, size_t index,
+                        uint8_t *data, size_t len, bool final) {
+  if (!index && !upload.owner) {
+    if (!len || !uploadAuthorized(request) || Update.isRunning() || systemRestartTime) return;
+    size_t space = ESP.getFreeSketchSpace();
+    if (space <= 0x1000) return;
+    Update.runAsync(true);
+    if (!Update.begin((space - 0x1000) & 0xFFFFF000, U_FLASH)) return;
+    upload.owner = request;
+    upload.lastWrite = millis();
+    request->onDisconnect([request]() {
+      if (upload.owner == request) cancelUpload();
+    });
+  }
+  if (upload.owner != request) return;
+  if (upload.expired(millis()) || !upload.accepts(request, index, len, Update.size()) ||
+      (len && Update.write(data, len) != len) || Update.hasError()) {
+    cancelUpload();
+    return;
+  }
+  upload.received += len;
+  upload.lastWrite = millis();
+  upload.complete = final;
 }
 
 void handleDescribe(AsyncWebServerRequest *request) {
@@ -976,34 +974,39 @@ web_server_setup()
 void
 web_server_loop() {
   Profile_Start(web_server_loop);
+  if (upload.expired(millis())) cancelUpload();
+  if (Update.isRunning()) {
+    Profile_End(web_server_loop, 5);
+    return;
+  }
 
   // Do we need to restart the WiFi?
-  if(wifiRestartTime > 0 && millis() > wifiRestartTime) {
+  if (timerDue(millis(), wifiRestartTime)) {
     wifiRestartTime = 0;
     wifi_restart();
   }
 
   // Do we need to restart MQTT?
-  if(mqttRestartTime > 0 && millis() > mqttRestartTime) {
+  if (timerDue(millis(), mqttRestartTime)) {
     mqttRestartTime = 0;
     mqtt_restart();
   }
 
   // Do we need to turn off the access point?
-  if(apOffTime > 0 && millis() > apOffTime) {
+  if (timerDue(millis(), apOffTime)) {
     apOffTime = 0;
     wifi_turn_off_ap();
   }
 
   // Do we need to restart the system?
-  if(systemRestartTime > 0 && millis() > systemRestartTime) {
+  if (timerDue(millis(), systemRestartTime)) {
     systemRestartTime = 0;
     wifi_disconnect();
     ESP.restart();
   }
 
   // Do we need to reboot the system?
-  if(systemRebootTime > 0 && millis() > systemRebootTime) {
+  if (timerDue(millis(), systemRebootTime)) {
     systemRebootTime = 0;
     wifi_disconnect();
     ESP.reset();

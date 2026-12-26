@@ -53,14 +53,12 @@ static bool roamingScan = false;
 static uint32_t webScanAt = 0;
 static bool webScanActive = false;
 static WifiPolicy policy;
-static uint32_t setupAt;
-static bool recoveryAP = false;
 static bool seenIP = false;
 uint32_t wifi_reconnects = 0;
 uint8_t wifi_last_reason = 0;
 
 bool wifi_web_scan_allowed() {
-  if (roamingScan) return false;
+  if (roamingScan || Update.isRunning()) return false;
   webScanAt = millis();
   webScanActive = true;
   return true;
@@ -136,7 +134,7 @@ static void finishScan(uint32_t now, bool eligible) {
 #endif
 
 int wifiLedState = !WIFI_LED_ON_STATE;
-unsigned long wifiLedTimeOut = millis();
+uint32_t lastLedChange = 0;
 #endif
 
 #ifndef WIFI_BUTTON
@@ -162,7 +160,6 @@ bool apMessage = false;
 void
 startAP() {
   roamingScan = false;
-  recoveryAP = false;
   DBUGLN("Starting AP");
 
   if (wifi_mode_is_sta()) {
@@ -347,14 +344,16 @@ void wifi_loop()
     MDNS.update();
   }
 #ifdef WIFI_LED
-  if ((isApOnly || !WiFi.isConnected()) &&
-      millis() > wifiLedTimeOut)
-  {
-    wifiLedState = !wifiLedState;
-    digitalWrite(WIFI_LED, wifiLedState);
-
-    int ledTime = isApOnly ? (0 == apClients ? WIFI_LED_AP_TIME : WIFI_LED_AP_CONNECTED_TIME) : WIFI_LED_STA_CONNECTING_TIME;
-    wifiLedTimeOut = millis() + ledTime;
+  if (isApOnly || !WiFi.isConnected()) {
+    const uint32_t interval = isApOnly ?
+        (apClients ? WIFI_LED_AP_CONNECTED_TIME : WIFI_LED_AP_TIME) :
+        WIFI_LED_STA_CONNECTING_TIME;
+    const uint32_t tick = millis();
+    if (tick - lastLedChange >= interval) {
+      lastLedChange = tick;
+      wifiLedState = !wifiLedState;
+      digitalWrite(WIFI_LED, wifiLedState);
+    }
   }
 #endif
 
@@ -380,13 +379,13 @@ void wifi_loop()
       wifiButtonTimeOut = millis();
     } else {
       DBUGF("Button released");
-      if(millis() > wifiButtonTimeOut + WIFI_BUTTON_AP_TIMEOUT) {
+      if(millis() - wifiButtonTimeOut >= WIFI_BUTTON_AP_TIMEOUT) {
         startAP();
       }
     }
   }
 
-  if(LOW == wifiButtonState && millis() > wifiButtonTimeOut + WIFI_BUTTON_FACTORY_RESET_TIMEOUT)
+  if(LOW == wifiButtonState && millis() - wifiButtonTimeOut >= WIFI_BUTTON_FACTORY_RESET_TIMEOUT)
   {
     delay(1000);
 
@@ -405,13 +404,18 @@ void wifi_loop()
     lastTick += seconds * 1000UL;
     wifi_uptime += seconds;
     const bool running = !Update.isRunning();
-    if (webScanActive && now - webScanAt >= 15000UL) webScanActive = false;
+    // Release unclaimed UI results if the browser stopped polling.
+    if (webScanActive && now - webScanAt >= 15000UL &&
+        WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
+      WiFi.scanDelete();
+      webScanActive = false;
+    }
     if (roamingScan) {
       finishScan(now, running && isClientOnly);
     } else if (running && isClientOnly && esid.length()) {
       bool online = WiFi.isConnected();
-      bool due = online && now - policy.lastTry >= 30000UL;
-      bool available = due && !webScanActive && !policy.cooling &&
+      bool due = online && policy.sampleDue(now);
+      bool available = due && !webScanActive &&
                        WiFi.scanComplete() != WIFI_SCAN_RUNNING &&
                        ESP.getFreeHeap() >= 16000 && ESP.getMaxFreeBlockSize() >= 4096;
       switch (policy.tick(now, online, due ? WiFi.RSSI() : 0, available)) {
@@ -422,15 +426,8 @@ void wifi_loop()
           // Forget any previously selected BSSID, including one that disappeared.
           WiFi.begin(esid.c_str(), epass.c_str());
           break;
-        case WifiPolicy::Setup:
-          startAP();
-          recoveryAP = true;
-          setupAt = now;
-          break;
         default: break;
       }
-    } else if (running && recoveryAP && !apClients && now - setupAt >= 60000UL) {
-      wifi_restart();
     }
   }
 
@@ -446,7 +443,6 @@ void wifi_restart() {
 
 void wifi_disconnect() {
   roamingScan = false;
-  recoveryAP = false;
   wifi_turn_off_ap();
   if (wifi_mode_is_sta()) {
     WiFi.disconnect(true);
