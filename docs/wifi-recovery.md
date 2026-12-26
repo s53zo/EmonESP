@@ -1,12 +1,49 @@
-# ESP8266 Wi-Fi recovery (3.1.4-k8.3)
+# ESP8266 Wi-Fi recovery (3.1.4-k8.4)
 
 This branch starts at upstream 3.1.4. The tested build target is `emonesp`
 (HUZZAH, 4 MB, 80 MHz). No SSID, credentials, AP addresses or channel
 list are built into the firmware. Existing CT topics and stored settings
 keep the 3.1.4 format.
 
+## Before OTA
+
+**The first update uses the old uploader. There is no automatic firmware rollback.**
+Do not rely on remote recovery after a failed boot. Keep physical access, a
+known-working serial recovery path and the original settings available. The
+`/config` response masks passwords and cannot restore them on its own.
+
+1. Confirm the target. The `emonesp` build assumes HUZZAH, 4 MB, DOUT at 40 MHz,
+   115200 baud UART, GPIO5 active-low control and GPIO0 LED/button. A reported
+   node type of `espwifi` and 4 MB image header alone do not prove this.
+2. Keep the [official 3.1.4 HUZZAH firmware](https://github.com/openenergymonitor/EmonESP/releases/download/3.1.4/firmware.bin)
+   available. It is an upstream image, not a backup of an individual unit.
+   Keep the exact new ELF and map alongside the BIN for decoding crashes.
+3. Check both raw binaries locally with `scripts/image_check.sh candidate.bin recovery.bin`.
+   Confirm their SHA-256 values against trusted copies. The checker verifies the two
+   headers, flash parameters, embedded length and CRC. It cannot prove the GPIO
+   profile, the publisher, the running flash layout or successful boot.
+4. Test on a spare unit first. Keep power stable and use a reliable local connection.
+   Use the existing firmware page for a single raw BIN. Never upload an ELF, ZIP,
+   filesystem image or compressed file. Avoid parallel uploads, scans or settings
+   changes. If a browser loses contact, check the installed version before retrying.
+5. Check the sensor before and after the update. From the repository root run
+   `python3 scripts/health_check.py DEVICE --version 3.1.4-k8.4 --broker BROKER`.
+   Substitute your IPs, use `--user USER` if needed, and omit `--version` for the
+   baseline. Optional broker verification requires `mosquitto_sub` and a readable
+   topic (`--topic`). The check expects four CTs, working MQTT and new input within
+   15 seconds. It sends no device changes. A shared topic cannot identify the sender.
+6. If the device boots but monitoring fails, check `/status` and compare
+   `input_frames`, `input_age_s`, `mqtt_connected`, `reset_reason`, `free_heap`,
+   `max_free_block` and `heap_fragmentation`. A reachable web uploader can accept
+   the checked original image. If no firmware boots, recovery requires local access.
+
 ## Station behaviour
 
+* Use `/savenetwork` with both `ssid` and `pass` (empty for open Wi-Fi).
+  The device tests credentials in RAM, then commits them after a matching
+  association and IP acquisition within 60 seconds. Otherwise it restores the
+  previous network or resumes first-time setup. This confirms local association,
+  not broker reachability. Bulk `/config` POSTs must omit Wi-Fi fields.
 * Start with the SDK's normal SSID association. On loss, allow the SDK
   to recover, then retry without a BSSID after 5, 10, 20 and subsequently
   30 seconds between attempts. Configured stations keep retrying
@@ -30,7 +67,7 @@ keep the 3.1.4 format.
   briefly interrupt packet reception while the radio visits other channels.
 * The browser scan lists up to 12 strongest entries and may return fewer
   under memory pressure. This limit does not affect automatic roaming.
-  The Arduino web scan still allocates its result array. Offline recovery
+  The web scan keeps a temporary fixed-size list of results. Offline recovery
   waits at most 15 seconds for an in-progress browser scan.
 * The existing MQTT loop reconnects independently. Broker outages alone
   never cause roaming. MQTT waits five seconds after each attempt. The
@@ -40,20 +77,25 @@ keep the 3.1.4 format.
   offline. Individual DNS and network calls can still block. This firmware
   does not buffer measurements offline. In Timer mode the output stays
   off until the first successful time sync after boot. Manual On and Off
-  are independent of clock sync.
+  are independent of clock sync. Timer mode expires after 40 days without
+  a time update. Emoncms failures back off for 30 seconds. MQTT is queued first.
 * HTTP firmware uploads use the configured web login if set. An incomplete
   upload is discarded on disconnect or after 30 seconds with no writes.
-  A request can upload one file. ArduinoOTA polling pauses during the
-  HTTP upload and while waiting for restart. These checks cover the
-  web uploader. They do not add authentication to the separate ArduinoOTA
-  service or provide firmware signature verification.
+  The new HTTP uploader checks the streamed image before committing it and
+  rejects insufficient heap, competing uploads, and incomplete or damaged files.
+  The build patches the pinned web library's partial-file cleanup in the build
+  directory. CRC detects accidental damage only.
+* The 4 MB gateway profile uses HTTP for OTA. ArduinoOTA, legacy UDP credential
+  provisioning, and WebSocket/serial consoles are disabled in this profile.
+  Existing CT readings, web status, MQTT and credential-based setup remain.
+  Restrict the web interface to a trusted LAN. HTTP has no transport encryption.
 
 ## Diagnostics
 
 GET `/status` adds `wifi_bssid` and `wifi_channel` while associated, plus
 `wifi_uptime` (seconds since boot), `wifi_reconnects` (IP acquisitions after
 the first) and `wifi_disconnect_reason` (last SDK reason code, initially 0).
-`srssi` remains in dBm. The existing web page need not be rebuilt.
+`srssi` remains in dBm. The response includes the running version, sketch size, physical flash size and free sketch space. The latter is not the maximum accepted upload size.
 
 When MQTT is enabled and connected, a report runs once per minute, one
 field per loop pass. Under the configured MQTT base topic the suffixes are
@@ -78,7 +120,7 @@ done
 The output is `.pio/build/emonesp/firmware.bin`. The branch's first commit
 pins the legacy dependencies and can be used as a comparison build.
 Host tests cover button handling, scan ranking, MQTT packet bounds, reconnect and
-deferred timers, and HTTP upload session state. Hardware and transport
+deferred timers, credential rollback, HTTP upload session state and the streamed image validator. Hardware and transport
 behaviour still need bench testing.
 
 Before installing, confirm the board, flash layout and GPIO assignments,

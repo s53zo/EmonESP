@@ -158,8 +158,14 @@ boolean mqtt_connect()
     DEBUG.println(F("MQTT connected"));
     mqtt_publish("describe", node_type);
     
-    String subscribe_topic = mqtt_topic + "/" + node_name + "/in/#";
-    mqttclient.subscribe(subscribe_topic.c_str());
+    char topic[MQTT_MAX_PACKET_SIZE];
+    int length = snprintf_P(topic, sizeof(topic), PSTR("%s/%s/in/#"),
+                            mqtt_topic.c_str(), node_name.c_str());
+    if (length <= 0 || !subscribeFits(sizeof(topic), length)) {
+      DEBUG.println(F("MQTT SUBSCRIBE exceeds packet capacity"));
+    } else if (!mqttclient.subscribe(topic)) {
+      DEBUG.println(F("MQTT SUBSCRIBE failed"));
+    }
     
   } else {
     DEBUG.print(F("MQTT failed: "));

@@ -22,3 +22,9 @@ inline bool connectFits(size_t capacity, size_t client, size_t user, size_t pass
   return client <= capacity && user <= capacity - client &&
          password <= capacity - client - user;
 }
+
+// PubSubClient 2.6 omits the final QoS byte in its SUBSCRIBE size check.
+// Reserve 5 header bytes, 2 packet ID bytes, 2 length bytes and 1 QoS byte.
+inline bool subscribeFits(size_t capacity, size_t topicLength) {
+  return capacity >= 10 && topicLength <= capacity - 10;
+}

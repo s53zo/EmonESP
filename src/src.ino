@@ -40,6 +40,7 @@ WiFiUDP ntpUDP;
 NTPClient timeClient(ntpUDP,"europe.pool.ntp.org",time_offset,60000);
 unsigned long last_ctrl_update = 0;
 static bool clockSynced = false;
+static uint32_t lastSync = 0;
 
 static uint32_t last_mem = 0;
 static uint32_t start_mem = 0;
@@ -72,8 +73,7 @@ void setup() {
 
   // ---------------------------------------------------------
   // pin setup
-  pinMode(WIFI_LED, OUTPUT);
-  digitalWrite(WIFI_LED, !WIFI_LED_ON_STATE);
+  wifi_led_write(!WIFI_LED_ON_STATE);
 
   pinMode(CONTROL_PIN, OUTPUT);
   digitalWrite(CONTROL_PIN, !CONTROL_PIN_ON_STATE);
@@ -101,9 +101,9 @@ void setup() {
   ota_setup();
   DBUGF("After ota_setup: %d", ESP.getFreeHeap());
 
-  // Start auto auth
+#ifndef EMONESP_4MB
   auth_setup();
-  DBUGF("After auth_setup: %d", ESP.getFreeHeap());
+#endif
 
   // Time
   timeClient.begin();
@@ -115,9 +115,9 @@ void setup() {
 } // end setup
 
 void led_flash(int ton, int toff) {
-  digitalWrite(WIFI_LED, WIFI_LED_ON_STATE);
+  wifi_led_write(WIFI_LED_ON_STATE);
   delay(ton);
-  digitalWrite(WIFI_LED, WIFI_LED_ON_STATE);
+  wifi_led_write(!WIFI_LED_ON_STATE);
   delay(toff);
 }
 
@@ -141,24 +141,32 @@ void loop()
   wifi_loop();
   // NTPClient only records successful updates and blocks on timeout.
   static RetryTimer ntpRetry;
-  if (wifi_client_connected() && !Update.isRunning() && ntpRetry.take(millis(), 30000UL)) {
-    if (timeClient.update()) clockSynced = true;
+  if (wifi_client_connected() && !web_update_busy() && ntpRetry.take(millis(), 30000UL)) {
+    if (timeClient.update()) {
+      clockSynced = true;
+      lastSync = millis();
+    }
     ntpRetry.last = millis();
   }
+
+  // NTPClient uses a 32-bit elapsed clock. Expire before its first wrap.
+  if (clockSynced && millis() - lastSync >= 40UL * 86400000UL) clockSynced = false;
 
   StaticJsonDocument<512> data;
   boolean gotInput = input_get(data);
 
-  if (wifi_client_connected())
+  if (wifi_client_connected() && !web_update_busy())
   {
     mqtt_loop();
     if(gotInput) {
-      emoncms_publish(data);
       event_send(data);
+      emoncms_publish(data);
     }
   }
 
-  auth_loop();
+#ifndef EMONESP_4MB
+  if (!web_update_busy()) auth_loop();
+#endif
 
   // --------------------------------------------------------------
   // CONTROL UPDATE
@@ -224,6 +232,6 @@ void event_send(JsonDocument &event)
   serializeJson(event, DEBUG_PORT);
   DBUGLN("");
   #endif
-  web_server_event(event);
   mqtt_publish(event);
+  web_server_event(event);
 }

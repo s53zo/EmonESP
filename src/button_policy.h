@@ -25,6 +25,9 @@ struct ButtonPolicy {
           blocked = false;
           return None;
         }
+        // A blocking network call may have hidden the actual release.
+        // Never infer a destructive action or open setup from a missed hold.
+        if (duration >= resetMs) return None;
         if (duration >= setupMs) return Setup;
         if (duration >= 100) return Toggle;
       }

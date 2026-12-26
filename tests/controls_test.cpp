@@ -34,6 +34,14 @@ int main() {
   assert(press(28100, false) == B::None);
   assert(press(28140, false) == B::None);
 
+  // If a stalled loop missed the exact reset threshold, do not infer a
+  // factory reset or setup request from a release first observed too late.
+  assert(press(30000, true) == B::None);
+  assert(press(30100, true) == B::None);
+  assert(press(39900, true) == B::None);
+  assert(press(40100, false) == B::None);
+  assert(press(40200, false) == B::None);
+
   ScanList list;
   for (int i = 0; i < 80; ++i) list.insert(i, i - 100);
   list.insert(80, -110);
@@ -49,5 +57,9 @@ int main() {
   assert(!connectFits(128, SIZE_MAX, 0, 0, false));
   assert(!connectFits(128, 7, SIZE_MAX, 0, false));
   assert(!connectFits(20, 0, 0, 0, false));
+  assert(subscribeFits(128, 118));
+  assert(!subscribeFits(128, 119));
+  assert(!subscribeFits(128, SIZE_MAX));
+  assert(!subscribeFits(9, 1));
   puts("Button, scan and MQTT bounds tests passed");
 }

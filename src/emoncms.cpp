@@ -37,6 +37,8 @@
 #include "input.h"
 #include "event.h"
 #include "urlencode.h"
+#include "retry_timer.h"
+#include "web_server.h"
 
 boolean emoncms_connected = false;
 boolean emoncms_updated = false;
@@ -44,7 +46,7 @@ boolean emoncms_updated = false;
 unsigned long packets_sent = 0;
 unsigned long packets_success = 0;
 
-unsigned long emoncms_connection_error_count = 0;
+static RetryTimer emoncmsRetry;
 
 const char *post_path = "/input/post?";
 
@@ -55,11 +57,9 @@ static void emoncms_result(bool success, String message)
 
   if(success) {
     packets_success++;
-    emoncms_connection_error_count = 0;
+    emoncmsRetry.armed = false;
   } else {
-    if(++emoncms_connection_error_count > 30) {
-      ESP.restart();
-    }
+    emoncmsRetry.last = millis();
   }
 
   if(emoncms_connected != success)
@@ -73,9 +73,17 @@ static void emoncms_result(bool success, String message)
 
 void emoncms_publish(JsonDocument &data)
 {
+  if (web_update_busy()) return;
+  if (emoncms_updated) {
+    emoncms_updated = false;
+    emoncmsRetry.armed = false;
+  }
+  const bool enabled = config_emoncms_enabled() && emoncms_apikey.length();
+  // After a failure, try the next fresh reading at least 30 seconds later.
+  if (enabled && !emoncmsRetry.take(millis(), 30000UL)) return;
   Profile_Start(emoncms_publish);
 
-  if (config_emoncms_enabled() && emoncms_apikey != 0)
+  if (enabled)
   {
     String url = emoncms_path.c_str();
     url += post_path;
